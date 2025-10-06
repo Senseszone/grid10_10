@@ -1,0 +1,238 @@
+// src/components/ConcentrationGridGame.jsx
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+
+/** iSenses bridge (stejný vzor jako u ostatních her) */
+function useISensesBridge(props) {
+  const { onEvent, onScore } = props;
+  const [sessionId, setSessionId] = useState(props.sessionId || "");
+  const [config, setConfig] = useState(props.config || {});
+  useEffect(() => {
+    const handler = (e) => {
+      const msg = e.data;
+      if (!msg || typeof msg !== "object") return;
+      if (msg.type === "SS_START" && msg.sessionId) {
+        setSessionId(msg.sessionId);
+        if (msg.config) setConfig((c) => ({ ...c, ...msg.config }));
+      }
+      if (msg.type === "SS_CONFIG" && msg.config) {
+        setConfig((c) => ({ ...c, ...msg.config }));
+      }
+    };
+    window.addEventListener("message", handler);
+    return () => window.removeEventListener("message", handler);
+  }, []);
+  const emitEvent = useCallback(
+    (e) => {
+      onEvent && onEvent(e);
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ type: "SS_EVENT", payload: e }, "*");
+      }
+    },
+    [onEvent]
+  );
+  const emitScore = useCallback(
+    (s) => {
+      const score = { sessionId: sessionId || props.sessionId, ...s };
+      onScore && onScore(score);
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ type: "SS_SCORE", payload: score }, "*");
+      }
+    },
+    [onScore, sessionId, props.sessionId]
+  );
+  return { sessionId: sessionId || props.sessionId, config, emitEvent, emitScore };
+}
+
+/** Pomocné */
+const pad2 = (n) => n.toString().padStart(2, "0");
+const shuffle = (arr) => {
+  const a = [...arr];
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+};
+
+export default function ConcentrationGridGame(props) {
+  const taskId = props.taskId || "concentration-grid-v1";
+  const { sessionId, config, emitEvent, emitScore } = useISensesBridge(props);
+
+  const GRID_SIZE = Number(config?.gridSize ?? props.gridSize ?? 10); // default 10×10
+  const GAP = Number(config?.gapPx ?? 4);
+  const FONT_BASE = Number(config?.fontPx ?? 18);
+
+  const numbers = useMemo(() => Array.from({ length: GRID_SIZE * GRID_SIZE }, (_, i) => i), [GRID_SIZE]);
+  const [layout, setLayout] = useState(() => shuffle(numbers));
+  const [target, setTarget] = useState(0);
+  const [running, setRunning] = useState(false);
+  const [errors, setErrors] = useState(0);
+
+  const startTs = useRef(null);
+  const lastCorrectPerf = useRef(null);
+  const reactionList = useRef([]);         // ms mezi správnými kliky
+  const errorPositions = useRef([]);       // čísla, kde došlo k chybě
+  const sequenceLog = useRef([]);          // {number, ts, rtMs}
+
+  /** Reset */
+  const reset = useCallback(() => {
+    setLayout(shuffle(numbers));
+    setTarget(0);
+    setRunning(false);
+    setErrors(0);
+    startTs.current = null;
+    lastCorrectPerf.current = null;
+    reactionList.current = [];
+    errorPositions.current = [];
+    sequenceLog.current = [];
+  }, [numbers]);
+
+  /** Start */
+  const start = useCallback(() => {
+    reset();
+    const now = Date.now();
+    startTs.current = now;
+    setRunning(true);
+    emitEvent({ type: "START", ts: now, data: { sessionId, taskId, grid: GRID_SIZE } });
+  }, [reset, sessionId, taskId, GRID_SIZE, emitEvent]);
+
+  /** Finish a score */
+  const finish = useCallback(() => {
+    setRunning(false);
+    const end = Date.now();
+    const durationMs = startTs.current ? end - startTs.current : 0;
+    const avg = reactionList.current.length
+      ? Math.round(reactionList.current.reduce((a, b) => a + b, 0) / reactionList.current.length)
+      : 0;
+    const best = reactionList.current.length ? Math.min(...reactionList.current) : 0;
+    const total = GRID_SIZE * GRID_SIZE;
+    const acc = Math.round(((total - errors) / total) * 100);
+
+    emitEvent({
+      type: "END",
+      ts: end,
+      data: { errors, avgReactionMs: avg, bestReactionMs: best, accuracyPct: acc },
+    });
+
+    emitScore({
+      taskId,
+      durationMs,
+      metrics: {
+        completionTimeSec: Math.round((durationMs / 1000) * 100) / 100,
+        errors,
+        reactionTimeAvgMs: avg,
+        reactionTimeBestMs: best,
+        accuracyPct: acc,
+      },
+      details: {
+        reactionTimeListMs: reactionList.current,
+        errorPositions: errorPositions.current,
+        sequenceLog: sequenceLog.current, // [{number, clickedAtISO, rtMs}]
+      },
+    });
+  }, [errors, taskId, emitEvent, emitScore, GRID_SIZE]);
+
+  /** Klik na buňku */
+  const onCellClick = useCallback(
+    (val) => {
+      if (!running) return;
+      if (val !== target) {
+        setErrors((e) => e + 1);
+        errorPositions.current.push(val);
+        emitEvent({ type: "MISS", ts: Date.now(), data: { expected: target, clicked: val } });
+        return;
+      }
+      // správně
+      const perfNow = performance.now();
+      let rt = null;
+      if (lastCorrectPerf.current != null) {
+        rt = Math.round(perfNow - lastCorrectPerf.current);
+        if (rt >= 0) reactionList.current.push(rt);
+      }
+      lastCorrectPerf.current = perfNow;
+
+      sequenceLog.current.push({
+        number: val,
+        clickedAtISO: new Date().toISOString(),
+        rtMs: rt,
+      });
+
+      emitEvent({ type: "HIT", ts: Date.now(), data: { number: val, rtMs: rt } });
+
+      if (target + 1 >= GRID_SIZE * GRID_SIZE) {
+        setTarget((t) => t + 1);
+        finish();
+      } else {
+        setTarget((t) => t + 1);
+      }
+    },
+    [running, target, GRID_SIZE, emitEvent, finish]
+  );
+
+  /** Styl */
+  const cellFont = useMemo(() => Math.max(12, Math.floor(FONT_BASE * (10 / GRID_SIZE))), [FONT_BASE, GRID_SIZE]);
+
+  /** Mount reset */
+  useEffect(() => reset(), [reset]);
+
+  return (
+    <div style={{ width: "100vw", height: "100vh", display: "flex", flexDirection: "column", background: "#1A4E8A", color: "#fff", padding: 16, gap: 12 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+        <div style={{ fontSize: 20, fontWeight: 700 }}>Concentration Grid {GRID_SIZE}×{GRID_SIZE}</div>
+        <div style={{ fontSize: 12, opacity: 0.85 }}>session: {sessionId || "–"} · task: {taskId}</div>
+      </div>
+
+      <div style={{ display: "flex", gap: 12, alignItems: "center" }}>
+        {!running ? (
+          <button onClick={start} style={{ padding: "8px 16px", borderRadius: 12, background: "#fff", color: "#000", border: "none" }}>
+            Start
+          </button>
+        ) : (
+          <button onClick={finish} style={{ padding: "8px 16px", borderRadius: 12, background: "#fff", color: "#000", border: "none" }}>
+            Ukončit
+          </button>
+        )}
+        <div>Další číslo: <b>{pad2(target)}</b></div>
+        <div>Chyby: {errors}</div>
+        <div>Krok: {target}/{GRID_SIZE * GRID_SIZE}</div>
+      </div>
+
+      <div
+        style={{
+          flex: 1,
+          display: "grid",
+          gridTemplateColumns: `repeat(${GRID_SIZE}, 1fr)`,
+          gridTemplateRows: `repeat(${GRID_SIZE}, 1fr)`,
+          gap: GAP,
+          background: "#0D2B55",
+          borderRadius: 12,
+          padding: GAP,
+          userSelect: "none",
+        }}
+      >
+        {layout.map((val) => (
+          <button
+            key={val}
+            onClick={() => onCellClick(val)}
+            disabled={!running}
+            style={{
+              background: "#FFFFFF",
+              border: "2px solid #D50032",
+              borderRadius: 8,
+              fontWeight: 700,
+              fontSize: cellFont,
+              cursor: running ? "pointer" : "default",
+              color: "#111",
+            }}
+          >
+            {pad2(val)}
+          </button>
+        ))}
+      </div>
+
+      <div style={{ fontSize: 12, opacity: 0.85 }}>
+        Úkol: Najdi a klikni čísla ve **správném pořadí** od 00 do {pad2(GRID_SIZE * GRID_SIZE - 1)} co nejrychleji.
+      </div>
+    </div>
+  );
+}
